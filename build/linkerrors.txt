@@ -1,8 +1,0 @@
-================================================================================
-Linker Errors
-Generated: 2026-07-31T18:45:21.932Z
-Total Errors: 1
-================================================================================
-
-[LNK1168] (MSVC)
-cannot open C:\Users\yb2\Desktop\Camera-Alignment\build\Debug\Camera-Alignment.exe for writing [C:\Users\yb2\Desktop\Camera-Alignment\build\Camera-Alignment.vcxproj]
