@@ -1,0 +1,53 @@
+Num-Steps = 2000
+Calibration matrix (pixels per step):
+  [-0.0496586, -0.000791495]
+  [0.00368442, -0.0373825]
+
+Num-Steps = 1000
+1 Calibration matrix (pixels per step):
+  [-0.0507737, -0.00246921]
+  [0.00139496, -0.0361821]
+
+2 Calibration matrix (pixels per step):
+  [-0.0514942, -0.00232821]
+  [0.00527489, -0.0370943]
+
+3 Calibration matrix (pixels per step):
+  [-0.0501584, -0.00418124]
+  [0.00435705, -0.0370302]
+
+Num-Steps = 300
+Calibration matrix (pixels per step):
+  [-0.057509, -0.00603746]
+  [-0.00757746, -0.0360187]
+
+Num-Steps = 100
+Calibration matrix (pixels per step):
+  [-0.0531887, -0.0025826]
+  [0.0155797, -0.0370699]
+
+Num-Steps = 50
+Calibration matrix (pixels per step):
+  [-0.0530933, -0.00408707]
+  [0.0247878, -0.0255652]
+
+--- I think effectively meaningless below this bar --- 
+
+Num-Steps = 10
+Calibration matrix (pixels per step):
+  [-0.0368381, 0.0468655]
+  [-0.00556831, -0.0242646]
+
+Num-Steps = 5
+Calibration matrix (pixels per step):
+  [0.0268574, -0.0926255]
+  [0.146154, 0.00269615]
+
+Num-Steps = 2
+Calibration matrix (pixels per step):
+  [-0.432511, -0.480738]
+  [0.0282415, -0.0112808]
+
+  Calibration matrix (pixels per step):
+  [0.155374, 0.317785]
+  [-0.0536759, -0.274165]

@@ -1,0 +1,10 @@
+^C:\USERS\YB2\DESKTOP\CAMERA-ALIGNMENT\BUILD\CMAKEFILES\AE07BD38E217EC1EC9F8D65949771E9E\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" -SC:/Users/yb2/Desktop/Camera-Alignment -BC:/Users/yb2/Desktop/Camera-Alignment/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/yb2/Desktop/Camera-Alignment/build/Camera-Alignment.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
