@@ -6,6 +6,7 @@
 #include <thread>
 #include <VimbaCPP/Include/VimbaCPP.h>
 #include "calibrate.h"
+#include "runtime_config.h"
 #include "utils.h"
 
 using namespace AVT::VmbAPI;
@@ -62,6 +63,39 @@ static void resetAcquisitionState(CameraPtr camera)
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
+static bool tryGetFeatureDouble(CameraPtr camera, const char* featureName, double& outValue)
+{
+    FeaturePtr feature;
+    if (camera->GetFeatureByName(featureName, feature) != VmbErrorSuccess)
+        return false;
+    return feature->GetValue(outValue) == VmbErrorSuccess;
+}
+
+static void printCaptureExposureGain(CameraPtr camera, const char* context)
+{
+    double exposure = 0.0;
+    bool hasExposure = tryGetFeatureDouble(camera, "ExposureTimeAbs", exposure)
+                    || tryGetFeatureDouble(camera, "ExposureTime", exposure);
+
+    double gain = 0.0;
+    bool hasGain = tryGetFeatureDouble(camera, "Gain", gain)
+                || tryGetFeatureDouble(camera, "GainRaw", gain)
+                || tryGetFeatureDouble(camera, "GainAbs", gain);
+
+    std::cout << " [" << context << "] capture settings: exposure=";
+    if (hasExposure)
+        std::cout << exposure << " us";
+    else
+        std::cout << "<unavailable>";
+
+    std::cout << ", gain=";
+    if (hasGain)
+        std::cout << gain;
+    else
+        std::cout << "<unavailable>";
+    std::cout << "\n";
+}
+
 
 double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double startExposure)
 {
@@ -95,10 +129,13 @@ double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double sta
         std::vector<VmbUchar_t> buffer;
         VmbUchar_t minIntensity, maxIntensity;
         VmbUint32_t width, height;
+        std::cout << " [auto-exposure] iteration " << (iter + 1) << "\n";
+        printCaptureExposureGain(camera, "auto-exposure");
         if (!captureFrame(camera, width, height, buffer, minIntensity, maxIntensity))
         {
             std::cout << " Warning: capture failed during exposure auto-tune; resetting acquisition state and retrying once\n";
             resetAcquisitionState(camera);
+            printCaptureExposureGain(camera, "auto-exposure retry");
 
             if (!captureFrame(camera, width, height, buffer, minIntensity, maxIntensity))
             {
@@ -184,12 +221,11 @@ int calibrate()
 
     std::cout << "Opened camera\n";
 
-    // --- Query user for width and height ---
-    VmbUint32_t requestedWidth, requestedHeight;
-    std::cout << "Enter desired frame width: ";
-    std::cin >> requestedWidth;
-    std::cout << "Enter desired frame height: ";
-    std::cin >> requestedHeight;
+    // --- Load ROI from compiled runtime config ---
+    VmbUint32_t requestedWidth = static_cast<VmbUint32_t>(RunConfig::ROI_WIDTH);
+    VmbUint32_t requestedHeight = static_cast<VmbUint32_t>(RunConfig::ROI_HEIGHT);
+    std::cout << "Using configured frame dimensions: " << requestedWidth
+              << " x " << requestedHeight << "\n";
 
     // --- Apply the requested ROI ---
     // Reset offsets to 0 first -- otherwise growing Width/Height can fail if
@@ -344,6 +380,7 @@ int calibrate()
     VmbUint32_t capturedWidth, capturedHeight;
 
     resetAcquisitionState(camera);
+    printCaptureExposureGain(camera, "calibration final capture");
 
     if (!captureFrame(camera, capturedWidth, capturedHeight, buffer, minIntensity, maxIntensity))
     {

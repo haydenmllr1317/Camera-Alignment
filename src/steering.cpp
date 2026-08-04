@@ -15,6 +15,7 @@
 #include <windows.h>  // serial port I/O for the Picomotor -- Windows only
 #include <VimbaCPP/Include/VimbaCPP.h>
 #include "steering.h"
+#include "runtime_config.h"
 #include "utils.h"
 #include <mutex>
 
@@ -35,7 +36,7 @@ const std::string LOGS_DIR   = "output/logs";
 // values actually used by the control loop are read from stdin in
 // main() (see promptForDouble / the PID + target setup block).
 // ---------------------------------------------------------------------
-const double PIXEL_TOLERANCE      = 0.5;    // px; below this, don't bother moving (deadband)
+const double PIXEL_TOLERANCE      = 1.0;    // px; below this, don't bother moving (deadband)
 const long   MAX_STEPS_PER_MOVE   = 5000;   // clamp so a bad fit/integral spike can't slam the stage
 const int    MOTION_TIMEOUT_MS    = 15000;  // how long to wait for a move to finish before giving up
 const char*  CALIBRATION_MATRIX_FILE = "steering_calibration_matrix.txt";
@@ -70,7 +71,21 @@ const double COM_CENTER_DIVERGENCE_THRESHOLD = 8.0; // px
 
 void ensureDirectories()
 {
-    fs::create_directories(FRAMES_DIR);
+    std::error_code ec;
+    fs::remove_all(FRAMES_DIR, ec);
+    if (ec)
+    {
+        std::cout << "Warning: could not clear " << FRAMES_DIR << ": " << ec.message() << "\n";
+        ec.clear();
+    }
+
+    fs::create_directories(FRAMES_DIR, ec);
+    if (ec)
+    {
+        std::cout << "Warning: could not create " << FRAMES_DIR << ": " << ec.message() << "\n";
+        ec.clear();
+    }
+
     fs::create_directories(LOGS_DIR);
 }
 
@@ -694,8 +709,10 @@ bool runCalibration(FrameBuffer& frameBuffer,
     std::cout << "The program will move each motor axis, measure how the beam shifts,\n"
               << "and build a 2x2 matrix that maps motor steps to beam motion in pixels.\n";
 
-    long axis1Steps = promptForLong("  Calibration move for axis 1 (steps)", DEFAULT_CALIBRATION_STEPS_AXIS1);
-    long axis2Steps = promptForLong("  Calibration move for axis 2 (steps)", DEFAULT_CALIBRATION_STEPS_AXIS2);
+    long axis1Steps = RunConfig::CALIBRATION_STEPS_AXIS1;
+    long axis2Steps = RunConfig::CALIBRATION_STEPS_AXIS2;
+    std::cout << "Using configured calibration steps: axis1=" << axis1Steps
+              << ", axis2=" << axis2Steps << "\n";
     if (axis1Steps == 0 || axis2Steps == 0)
     {
         std::cout << "Calibration step counts must be non-zero.\n";
@@ -930,7 +947,9 @@ int steer()
     {
         std::cout << "\nFound saved calibration matrix in " << CALIBRATION_MATRIX_FILE << ":\n";
         printCalibrationMatrix(calibrationMatrix);
-        haveCalibration = promptForYesNo("Use the saved calibration matrix?", true);
+        haveCalibration = RunConfig::USE_SAVED_CALIBRATION_MATRIX;
+        std::cout << "Using runtime config: USE_SAVED_CALIBRATION_MATRIX="
+                  << (RunConfig::USE_SAVED_CALIBRATION_MATRIX ? "true" : "false") << "\n";
     }
 
     if (!haveCalibration)
@@ -972,26 +991,34 @@ int steer()
     double frameCenterX = darkWidth / 2.0;
     double frameCenterY = darkHeight / 2.0;
 
-    std::cout << "\n--- PID gains, X axis (axis 1) ---\n";
-    double pidKpX = promptForDouble("  Kp (X)", DEFAULT_PID_KPX);
-    double pidKiX = promptForDouble("  Ki (X)", DEFAULT_PID_KIX);
-    double pidKdX = promptForDouble("  Kd (X)", DEFAULT_PID_KDX);
+    double pidKpX = RunConfig::PID_KP_X;
+    double pidKiX = RunConfig::PID_KI_X;
+    double pidKdX = RunConfig::PID_KD_X;
 
-    std::cout << "\n--- PID gains, Y axis (axis 2) ---\n";
-    double pidKpY = promptForDouble("  Kp (Y)", DEFAULT_PID_KPY);
-    double pidKiY = promptForDouble("  Ki (Y)", DEFAULT_PID_KIY);
-    double pidKdY = promptForDouble("  Kd (Y)", DEFAULT_PID_KDY);
+    double pidKpY = RunConfig::PID_KP_Y;
+    double pidKiY = RunConfig::PID_KI_Y;
+    double pidKdY = RunConfig::PID_KD_Y;
 
-    std::cout << "\n--- Move (pixels), starting from the frame center ("
-              << frameCenterX << ", " << frameCenterY << ") ---\n";
-    double deltaX = promptForDouble("  Move in X", 0.0);
-    double deltaY = promptForDouble("  Move in Y", 0.0);
+    double deltaX = RunConfig::MOVE_DELTA_X;
+    double deltaY = RunConfig::MOVE_DELTA_Y;
 
-    std::cout << "\n--- Delay between target switches (seconds) ---\n";
-    double switchDelaySeconds = promptForDouble("  Switch delay", DEFAULT_SWITCH_DELAY_SECONDS);
+    double switchDelaySeconds = RunConfig::SWITCH_DELAY_SECONDS;
 
-    TuningAxis tuningAxis = promptForTuningAxis();
-    TuneDirection tuneDirection = promptForTuneDirection();
+    TuningAxis tuningAxis = TuningAxis::Both;
+    {
+        std::string axisValue = RunConfig::TUNING_AXIS ? RunConfig::TUNING_AXIS : "both";
+        std::transform(axisValue.begin(), axisValue.end(), axisValue.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (axisValue == "x" || axisValue == "xonly") tuningAxis = TuningAxis::XOnly;
+        else if (axisValue == "y" || axisValue == "yonly") tuningAxis = TuningAxis::YOnly;
+    }
+
+    TuneDirection tuneDirection = TuneDirection::Forward;
+    {
+        std::string directionValue = RunConfig::LOG_DIRECTION ? RunConfig::LOG_DIRECTION : "forward";
+        std::transform(directionValue.begin(), directionValue.end(), directionValue.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        if (directionValue == "backward" || directionValue == "back")
+            tuneDirection = TuneDirection::Backward;
+    }
 
     double targetX[2] = { frameCenterX, frameCenterX + deltaX };
     double targetY[2] = { frameCenterY, frameCenterY + deltaY };
@@ -1007,11 +1034,19 @@ int steer()
     std::cout << "\nCamera + Picomotor configured. Starting closed-loop centering.\n";
     std::cout << "Press 'q' at any time to stop.\n\n";
 
+    if (RunConfig::PROMPT_BEFORE_PID_START)
+    {
+        std::cout << "Press Enter to begin PID loop...";
+        std::string beginLine;
+        std::getline(std::cin, beginLine);
+    }
+
     PIDController pidX(pidKpX, pidKiX, pidKdX, PID_INTEGRAL_LIMIT);
     PIDController pidY(pidKpY, pidKiY, pidKdY, PID_INTEGRAL_LIMIT);
 
     auto lastSaveTime = std::chrono::steady_clock::now();
     auto lastPidTime  = std::chrono::steady_clock::now();
+    auto lastIntensityLogTime = std::chrono::steady_clock::now();
     int savedFrameCount = 0;
 
     auto lastWarningTime = std::chrono::steady_clock::now();
@@ -1021,9 +1056,9 @@ int steer()
     auto targetSwitchTime = std::chrono::steady_clock::now(); // stamped whenever we switch targets
     int settleEventCount = 0;
 
-    // CSV log of every iteration for later PID tuning. Only iterations on
-    // the selected-direction leg (see isSelectedDirectionLeg) actually get
-    // written -- the loop itself still ping-pongs both ways regardless.
+    // CSV log of every iteration for later PID tuning.
+    // selectedDirectionLeg marks whether this row is on the configured
+    // forward/backward leg.
     std::string axisTag = (tuningAxis == TuningAxis::XOnly) ? "X" :
                            (tuningAxis == TuningAxis::YOnly) ? "Y" : "XY";
     std::string directionTag = tuneDirectionLabel(tuneDirection);
@@ -1036,7 +1071,7 @@ int steer()
     }
     else
     {
-        logFile << "iteration,targetIdx,targetX,targetY,offsetX,realOffsetX,offsetY,realOffsetY,sigmaX,sigmaY,step1,step2,moved,axis1DurationMs,axis2DurationMs\n";
+        logFile << "iteration,targetIdx,targetX,targetY,offsetX,realOffsetX,offsetY,realOffsetY,sigmaX,sigmaY,step1,step2,moved,axis1DurationMs,axis2DurationMs,selectedDirectionLeg\n";
     }
 
     // Separate log of each settle/switch event and how long resettling took
@@ -1092,10 +1127,14 @@ int steer()
 
         // now we compute COM of the frame to get a rough estimate of the beam center
         double sumX = 0, sumY = 0, sumIntensity = 0;
+        unsigned char peakCorrected = 0;
         for (int y = 0; y < (int)height; y++)
             for (int x = 0; x < (int)width; x++)
             {
-                double val = corrected[y * width + x]; 
+                unsigned char px = corrected[y * width + x];
+                if (px > peakCorrected) peakCorrected = px;
+
+                double val = px;
                 sumX += x * val;
                 sumY += y * val;
                 sumIntensity += val;
@@ -1105,6 +1144,16 @@ int steer()
         {
             std::cout << "Frame is entirely zero intensity, skipping\n";
             continue;
+        }
+
+        auto intensityNow = std::chrono::steady_clock::now();
+        if (intensityNow - lastIntensityLogTime >= std::chrono::seconds(1))
+        {
+            double meanCorrected = sumIntensity / (static_cast<double>(width) * static_cast<double>(height));
+            std::cout << "[intensity] mean=" << meanCorrected
+                      << " peak=" << static_cast<int>(peakCorrected)
+                      << " (iter " << iteration << ")\n";
+            lastIntensityLogTime = intensityNow;
         }
 
         double comX = sumX / sumIntensity;
@@ -1197,6 +1246,8 @@ int steer()
                 / std::sqrt(inverseCalibrationMatrix.m22 * inverseCalibrationMatrix.m22
                           + inverseCalibrationMatrix.m12 * inverseCalibrationMatrix.m12);
 
+            std::cout << "Real axis ratios: X=" << realRatioX << " Y=" << realRatioY << "\n";
+            
             double realDeltaX = realRatioX * deltaX;
             double realDeltaY = realRatioY * deltaY;
 
@@ -1229,14 +1280,9 @@ int steer()
                                 << " (" << curTargetX << ", " << curTargetY << ") in "
                                 << resettleSeconds << " s\n";
 
-                    // Only the selected direction's resettle events get
-                    // logged/counted -- see isSelectedDirectionLeg.
-                    if (isSelectedDirectionLeg(currentTargetIdx, tuneDirection))
-                    {
-                        settleEventCount++;
-                        settleLogFile << settleEventCount << "," << currentTargetIdx << ","
-                                        << curTargetX << "," << curTargetY << "," << resettleSeconds << "\n";
-                    }
+                    settleEventCount++;
+                    settleLogFile << settleEventCount << "," << currentTargetIdx << ","
+                                  << curTargetX << "," << curTargetY << "," << resettleSeconds << "\n";
                 }
                 else
                 {
@@ -1330,35 +1376,29 @@ int steer()
                     if (axis1First)
                     {
                         runAxisMove(1, step1, axis1DurationMs);
-                        runAxisMove(2, step2, axis2DurationMs);
+                        //runAxisMove(2, step2, axis2DurationMs);
                     }
                     else
                     {
                         runAxisMove(2, step2, axis2DurationMs);
-                        runAxisMove(1, step1, axis1DurationMs);
+                        //runAxisMove(1, step1, axis1DurationMs);
                     }
                 }
             }
 
-            // Only write this iteration to the CSV if it's on the
-            // selected-direction leg (see isSelectedDirectionLeg). The
-            // control loop itself still ran normally either way.
-            if (isSelectedDirectionLeg(logTargetIdx, tuneDirection))
-            {
-                logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY << ","
-                         << offsetX << "," << realOffsetX << "," << offsetY << "," << realOffsetY << ","
-                         << sigmaX << "," << sigmaY << "," << step1 << "," << step2 << ","
-                         << (moved ? 1 : 0) << "," << axis1DurationMs << "," << axis2DurationMs << "\n";
-            }
+            bool selectedDirectionLeg = isSelectedDirectionLeg(logTargetIdx, tuneDirection);
+            logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY << ","
+                     << offsetX << "," << realOffsetX << "," << offsetY << "," << realOffsetY << ","
+                     << sigmaX << "," << sigmaY << "," << step1 << "," << step2 << ","
+                     << (moved ? 1 : 0) << "," << axis1DurationMs << "," << axis2DurationMs << ","
+                     << (selectedDirectionLeg ? 1 : 0) << "\n";
         }
         else
         {
             std::cout << "Fit failed this iteration (COM: " << comX << ", " << comY << ")\n";
-            if (isSelectedDirectionLeg(logTargetIdx, tuneDirection))
-            {
-                logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY
-                         << ",,,,,,,,0,0,0" << "\n";
-            }
+            bool selectedDirectionLeg = isSelectedDirectionLeg(logTargetIdx, tuneDirection);
+            logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY
+                     << ",,,,,,,,0,0,0,," << (selectedDirectionLeg ? 1 : 0) << "\n";
         }
 
         // --- Save a frame once per second, into its own folder ---
@@ -1370,6 +1410,8 @@ int steer()
             char filename[64];
             snprintf(filename, sizeof(filename), "live_frame_%04d.pgm", savedFrameCount);
             savePGM(FRAMES_DIR + "/" + filename, corrected, width, height);
+            logFile.flush();
+            settleLogFile.flush();
             lastSaveTime = now;
         }
     }

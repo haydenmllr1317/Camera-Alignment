@@ -3,6 +3,7 @@
 #include "steering.h"
 #include "reliability_check.h"
 #include <iostream>
+#include <limits>
 
 int main() {
     calibrate();
@@ -28,6 +29,8 @@ int main() {
             std::cout << "Invalid selection. Please enter 1 or 2.\n\n";
         }
     }
+
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
 
     if (mode == 1)
     {

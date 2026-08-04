@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 #include <limits>
+#include <chrono>
+#include <thread>
 #include <VimbaCPP/Include/VimbaCPP.h>
 #include "dark_frame.h"
 #include "utils.h"
@@ -22,6 +24,91 @@ static VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
     VmbInt64_t steps = (clamped - minVal) / stepVal;
     clamped = minVal + steps * stepVal;
     return clamped;
+}
+
+static void resetAcquisitionState(CameraPtr camera)
+{
+    FeaturePtr acquisitionStopFeature;
+    if (camera->GetFeatureByName("AcquisitionStop", acquisitionStopFeature) == VmbErrorSuccess)
+        acquisitionStopFeature->RunCommand();
+
+    FeaturePtr acquisitionAbortFeature;
+    if (camera->GetFeatureByName("AcquisitionAbort", acquisitionAbortFeature) == VmbErrorSuccess)
+        acquisitionAbortFeature->RunCommand();
+
+    FeaturePtr acquisitionModeFeature;
+    if (camera->GetFeatureByName("AcquisitionMode", acquisitionModeFeature) == VmbErrorSuccess)
+    {
+        if (acquisitionModeFeature->SetValue("SingleFrame") != VmbErrorSuccess)
+        {
+            acquisitionModeFeature->SetValue("Continuous");
+        }
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
+static void disableAutoFeaturesForManualCapture(CameraPtr camera)
+{
+    FeaturePtr exposureAutoFeature;
+    if (camera->GetFeatureByName("ExposureAuto", exposureAutoFeature) == VmbErrorSuccess)
+    {
+        if (exposureAutoFeature->SetValue("Off") != VmbErrorSuccess)
+            std::cout << "Warning: could not disable ExposureAuto; exposure may drift\n";
+    }
+
+    FeaturePtr gainAutoFeature;
+    if (camera->GetFeatureByName("GainAuto", gainAutoFeature) == VmbErrorSuccess)
+    {
+        if (gainAutoFeature->SetValue("Off") != VmbErrorSuccess)
+            std::cout << "Warning: could not disable GainAuto; brightness may drift\n";
+    }
+
+    FeaturePtr whiteBalAutoFeature;
+    if (camera->GetFeatureByName("BalanceWhiteAuto", whiteBalAutoFeature) == VmbErrorSuccess)
+    {
+        whiteBalAutoFeature->SetValue("Off");
+    }
+
+    FeaturePtr triggerModeFeature;
+    if (camera->GetFeatureByName("TriggerMode", triggerModeFeature) == VmbErrorSuccess)
+    {
+        if (triggerModeFeature->SetValue("Off") != VmbErrorSuccess)
+            std::cout << "Warning: could not set TriggerMode=Off; captures may timeout\n";
+    }
+}
+
+static bool tryGetFeatureDouble(CameraPtr camera, const char* featureName, double& outValue)
+{
+    FeaturePtr feature;
+    if (camera->GetFeatureByName(featureName, feature) != VmbErrorSuccess)
+        return false;
+    return feature->GetValue(outValue) == VmbErrorSuccess;
+}
+
+static void printCaptureExposureGain(CameraPtr camera, const char* context)
+{
+    double exposure = 0.0;
+    bool hasExposure = tryGetFeatureDouble(camera, "ExposureTimeAbs", exposure)
+                    || tryGetFeatureDouble(camera, "ExposureTime", exposure);
+
+    double gain = 0.0;
+    bool hasGain = tryGetFeatureDouble(camera, "Gain", gain)
+                || tryGetFeatureDouble(camera, "GainRaw", gain)
+                || tryGetFeatureDouble(camera, "GainAbs", gain);
+
+    std::cout << " [" << context << "] capture settings: exposure=";
+    if (hasExposure)
+        std::cout << exposure << " us";
+    else
+        std::cout << "<unavailable>";
+
+    std::cout << ", gain=";
+    if (hasGain)
+        std::cout << gain;
+    else
+        std::cout << "<unavailable>";
+    std::cout << "\n";
 }
 
 
@@ -157,14 +244,20 @@ int darkFrame()
         }
     }
 
+    // Keep capture settings manual and deterministic across dark/signal steps.
+    disableAutoFeaturesForManualCapture(camera);
+
     // --- Capture dark frame ---
     std::cout << "\n>>> Block the light source now, then press Enter to capture the dark frame...";
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n'); // clears buffer so old \n isn't interpreted as Enter
     std::cin.get();
 
     VmbUint32_t uWidth = (VmbUint32_t)width, uHeight = (VmbUint32_t)height;
     std::vector<VmbUchar_t> darkBuffer;
     VmbUchar_t darkMin, darkMax;
+
+    resetAcquisitionState(camera);
+    exposureFeature->SetValue(exposureTime);
+    printCaptureExposureGain(camera, "dark frame");
 
     if (!captureFrame(camera, uWidth, uHeight, darkBuffer, darkMin, darkMax))
     {
@@ -184,6 +277,10 @@ int darkFrame()
 
     std::vector<VmbUchar_t> signalBuffer;
     VmbUchar_t signalMin, signalMax;
+
+    resetAcquisitionState(camera);
+    exposureFeature->SetValue(exposureTime);
+    printCaptureExposureGain(camera, "signal frame");
 
     if (!captureFrame(camera, uWidth, uHeight, signalBuffer, signalMin, signalMax))
     {
