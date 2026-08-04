@@ -1,9 +1,10 @@
- #define NOMINMAX
+#define NOMINMAX
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <thread>
@@ -26,126 +27,31 @@ const int MAX_ITERATIONS = 10000; // safety backstop
 const std::string FRAMES_DIR = "reliability_output/frames";
 const std::string LOGS_DIR   = "reliability_output/logs";
 
-void ensureDirectories()
+void ensureReliabilityDirectories()
 {
     fs::create_directories(FRAMES_DIR);
     fs::create_directories(LOGS_DIR);
 }
 
 
-bool loadPGM(const std::string& filename, std::vector<unsigned char>& buffer,
-             int& width, int& height)
+// Clamps 'requested' into the feature's valid [min, max] range and snaps
+// it down to the nearest allowed increment (some cameras only accept
+// offsets/sizes that are a multiple of a step, e.g. 2px or 4px).
+static VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
 {
-    std::ifstream file(filename, std::ios::binary);
-    if (!file.is_open())
-    {
-        std::cout << "Failed to open " << filename << "\n";
-        return false;
-    }
+    VmbInt64_t minVal = 0, maxVal = 0, stepVal = 1;
+    feature->GetRange(minVal, maxVal);
+    feature->GetIncrement(stepVal);
+    if (stepVal <= 0) stepVal = 1;
 
-    std::string magic;
-    file >> magic;
-    if (magic != "P5") return false;
-
-    file >> width >> height;
-    int maxVal;
-    file >> maxVal;
-    file.get();
-
-    size_t totalPixels = (size_t)width * (size_t)height;
-    buffer.resize(totalPixels);
-    file.read(reinterpret_cast<char*>(buffer.data()), totalPixels);
-
-    return (bool)file || file.eof();
+    VmbInt64_t clamped = std::max(minVal, std::min(maxVal, requested));
+    VmbInt64_t steps = (clamped - minVal) / stepVal;
+    clamped = minVal + steps * stepVal;
+    return clamped;
 }
-
-// this is juust doing inv(X^T X)*X^T y to solve for the least-squares fit of a Gaussian to a 1D slice of the beam
-bool solve3x3(double A[3][3], double b[3], double x[3])
-{
-    double det = A[0][0]*(A[1][1]*A[2][2] - A[1][2]*A[2][1])
-               - A[0][1]*(A[1][0]*A[2][2] - A[1][2]*A[2][0])
-               + A[0][2]*(A[1][0]*A[2][1] - A[1][1]*A[2][0]);
-
-    if (std::abs(det) < 1e-12) return false;
-    double invDet = 1.0 / det;
-
-    x[0] = invDet * (b[0]*(A[1][1]*A[2][2]-A[1][2]*A[2][1]) - A[0][1]*(b[1]*A[2][2]-A[1][2]*b[2]) + A[0][2]*(b[1]*A[2][1]-A[1][1]*b[2]));
-    x[1] = invDet * (A[0][0]*(b[1]*A[2][2]-A[1][2]*b[2]) - b[0]*(A[1][0]*A[2][2]-A[1][2]*A[2][0]) + A[0][2]*(A[1][0]*b[2]-b[1]*A[2][0]));
-    x[2] = invDet * (A[0][0]*(A[1][1]*b[2]-b[1]*A[2][1]) - A[0][1]*(A[1][0]*b[2]-b[1]*A[2][0]) + b[0]*(A[1][0]*A[2][1]-A[1][1]*A[2][0]));
-
-    return true;
-}
-
-// reminder to myself, & is a reference (NOT A POINTER). reference just points to the previously defined variable
-bool fitGaussianLeastSquares(const std::vector<double>& slice, double noiseThreshold,
-                              double& center, double& sigma, int& pointsUsed)
-{
-    double Sx0=0, Sx1=0, Sx2=0, Sx3=0, Sx4=0, Sy0=0, Sy1=0, Sy2=0;
-    pointsUsed = 0; // number of points used in the fit (above noise threshold aka not totally dark points)
-
-    // these entries might seem weird, but they are just X^T X and X^T y to make math simpler.
-    for (size_t i = 0; i < slice.size(); i++)
-    {
-        double val = slice[i];
-        if (val <= noiseThreshold) continue; // skip noisy dark pixels as will just screw up the fit.
-
-        double x = (double)i;
-        double y = std::log(val);
-        double x2 = x*x, x3 = x2*x, x4 = x2*x2;
-
-        Sx0 += 1.0; Sx1 += x; Sx2 += x2; Sx3 += x3; Sx4 += x4;
-        Sy0 += y; Sy1 += x*y; Sy2 += x2*y;
-        pointsUsed++;
-    }
-
-    if (pointsUsed < 5) return false;
-
-    double A[3][3] = { {Sx4,Sx3,Sx2}, {Sx3,Sx2,Sx1}, {Sx2,Sx1,Sx0} };
-    double B[3] = { Sy2, Sy1, Sy0 };
-    double coeffs[3];
-
-    if (!solve3x3(A, B, coeffs)) return false;
-
-    double a = coeffs[0];
-    double b = coeffs[1];
-
-    if (a >= 0) return false;
-
-    center = -b / (2.0 * a);
-    sigma = std::sqrt(-1.0 / (2.0 * a));
-
-    return true;
-}
-
-// Simply just finds the index of the maximum value in a slice. Used to seed the Gaussian fit.
-int findPeakIndex(const std::vector<double>& slice)
-{
-    if (slice.empty())
-    {
-        std::cout << "Warning: findPeakIndex called with empty slice\n";
-        return 0;
-    }
-    
-    int peakIdx = 0;
-    double peakVal = slice[0];
-    for (size_t i = 1; i < slice.size(); i++)
-        if (slice[i] > peakVal) { peakVal = slice[i]; peakIdx = (int)i; }
-    return peakIdx;
-}
-
-
 
 const int NUM_ACQUISITION_BUFFERS = 5; // small pipeline; raise if you see frequent getLatestFrame timeouts
  
-struct FrameBuffer
-{
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool hasNewFrame = false;
-    VmbUint32_t width = 0;
-    VmbUint32_t height = 0;
-    std::vector<unsigned char> data;
-};
  
 class ContinuousFrameObserver : virtual public IFrameObserver
 {
@@ -195,158 +101,10 @@ public:
 private:
     FrameBuffer* m_pBuffer;
 };
- 
-// Call once, right before you want frames to start streaming. Leaves the
-// camera acquiring continuously until stopContinuousAcquisition() is called.
-bool startContinuousAcquisition(CameraPtr camera, FrameBuffer& frameBuffer,
-                                IFrameObserverPtr& outObserver,
-                                std::vector<FramePtr>& outFrames)
-{
-    // in case a program was stopped mid-acquisition, try to stop it first. Ignore errors.
-    FeaturePtr preemptiveStopFeature;
-    if (camera->GetFeatureByName("AcquisitionStop", preemptiveStopFeature) == VmbErrorSuccess)
-        preemptiveStopFeature->RunCommand();
-    
-    // set acquisition mode to continuous and start acquisition
-    FeaturePtr acquisitionModeFeature;
-    VmbErrorType err = camera->GetFeatureByName("AcquisitionMode", acquisitionModeFeature);
-    if (err != VmbErrorSuccess)
-    {
-        std::cout << "GetFeatureByName(AcquisitionMode) failed, error=" << err << "\n";
-        return false;
-    }
-
-    err = acquisitionModeFeature->SetValue("Continuous");
-    if (err != VmbErrorSuccess)
-    {
-        std::cout << "SetValue(AcquisitionMode, Continuous) failed, error=" << err << "\n";
-        
-        bool readable = false, writable = false;
-        acquisitionModeFeature->IsReadable(readable);
-        acquisitionModeFeature->IsWritable(writable);
-        std::cout << "AcquisitionMode readable=" << readable << ", writable=" << writable << "\n";
-
-        std::string currentVal;
-        if (acquisitionModeFeature->GetValue(currentVal) == VmbErrorSuccess)
-            std::cout << "AcquisitionMode current value=" << currentVal << "\n";
-        
-        return false;
-    }
-
-    VmbInt64_t payloadSize = 0;
-    FeaturePtr payloadFeature;
-    if (camera->GetFeatureByName("PayloadSize", payloadFeature) != VmbErrorSuccess ||
-        payloadFeature->GetValue(payloadSize) != VmbErrorSuccess)
-    {
-        std::cout << "Could not read PayloadSize\n";
-        return false;
-    }
- 
-    outObserver = IFrameObserverPtr(new ContinuousFrameObserver(camera, &frameBuffer));
- 
-    outFrames.clear();
-    // creates NUM_ACQUISITION_BUFFERS space for frames and attach observer to each frame
-    for (int i = 0; i < NUM_ACQUISITION_BUFFERS; i++)
-    {
-        FramePtr pFrame(new Frame(payloadSize));
-        pFrame->RegisterObserver(outObserver);
-        if (camera->AnnounceFrame(pFrame) != VmbErrorSuccess)
-        {
-            std::cout << "AnnounceFrame failed on buffer " << i << "\n";
-            return false;
-        }
-        outFrames.push_back(pFrame);
-    }
- 
-    // move into capture mode
-    if (camera->StartCapture() != VmbErrorSuccess)
-    {
-        std::cout << "StartCapture failed\n";
-        return false;
-    }
- 
-    // queue all the frames so the camera can start filling them
-    for (auto& pFrame : outFrames)
-    {
-        if (camera->QueueFrame(pFrame) != VmbErrorSuccess)
-        {
-            std::cout << "QueueFrame failed\n";
-            return false;
-        }
-    }
- 
-    FeaturePtr acquisitionStartFeature;
-    if (camera->GetFeatureByName("AcquisitionStart", acquisitionStartFeature) != VmbErrorSuccess ||
-        acquisitionStartFeature->RunCommand() != VmbErrorSuccess)
-    {
-        std::cout << "AcquisitionStart command failed\n";
-        return false;
-    }
- 
-    return true;
-}
- 
-// Call once, after your tracking loop is done, before closing the camera.
-void stopContinuousAcquisition(CameraPtr camera, std::vector<FramePtr>& frames)
-{
-    FeaturePtr acquisitionStopFeature;
-    if (camera->GetFeatureByName("AcquisitionStop", acquisitionStopFeature) == VmbErrorSuccess)
-        acquisitionStopFeature->RunCommand();
- 
-    camera->EndCapture();
-    camera->FlushQueue();
-    camera->RevokeAllFrames();
-    frames.clear();
-}
- 
-// Drop-in replacement for the captureFrame() call inside the tracking
-// loop. Blocks up to timeoutMs waiting for the observer to deliver a new
-// frame, then copies it out. Returns false on timeout (treat like the old
-// "capture failed, skipping this iteration" case).
-bool getLatestFrame(FrameBuffer& frameBuffer, VmbUint32_t& outWidth, VmbUint32_t& outHeight,
-                    std::vector<unsigned char>& outBuffer, int timeoutMs = 100)
-{
-    std::unique_lock<std::mutex> lock(frameBuffer.mutex);
-    bool gotFrame = frameBuffer.cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                            [&frameBuffer] { return frameBuffer.hasNewFrame; });
-    if (!gotFrame) return false;
- 
-    outWidth = frameBuffer.width;
-    outHeight = frameBuffer.height;
-    outBuffer = frameBuffer.data; // one copy out to the caller's buffer
-    frameBuffer.hasNewFrame = false;
-    return true;
-}
-
-
-// Prompts for a double, showing 'defaultValue'. Pressing Enter with no
-// input accepts the default. Re-prompts on unparsable input.
-double promptForDouble(const std::string& prompt, double defaultValue)
-{
-    while (true)
-    {
-        std::cout << prompt << " [default " << defaultValue << "]: ";
-        std::string line;
-        std::getline(std::cin, line);
-
-        if (line.empty()) return defaultValue;
-
-        try
-        {
-            size_t idx;
-            double value = std::stod(line, &idx);
-            return value;
-        }
-        catch (...)
-        {
-            std::cout << "  Could not parse that as a number, try again.\n";
-        }
-    }
-}
 
 int reliability_check()
 {
-    ensureDirectories();
+    ensureReliabilityDirectories();
 
     // --- Load exposure/gain params ---
     double exposureTime;
@@ -395,6 +153,14 @@ int reliability_check()
         return 1;
     }
 
+    // Cleanup helper for the various failure points below, so each early
+    // return doesn't have to repeat the whole teardown chain by hand.
+    auto closeCameraAndShutdown = [&]()
+    {
+        camera->Close();
+        system.Shutdown();
+    };
+
     // --- Set exposure on camera ---
     FeaturePtr exposureFeature;
     VmbErrorType featErr = camera->GetFeatureByName("ExposureTimeAbs", exposureFeature);
@@ -404,8 +170,7 @@ int reliability_check()
         if (featErr != VmbErrorSuccess)
         {
             std::cout << "Could not find ExposureTime feature\n";
-            camera->Close();
-            system.Shutdown();
+            closeCameraAndShutdown();
             return 1;
         }
     }
@@ -413,13 +178,13 @@ int reliability_check()
     if (exposureFeature->SetValue(exposureTime) != VmbErrorSuccess)
     {
         std::cout << "Failed to set exposure time\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
 
     // --- Apply the requested ROI ---
-    // Ensure offset starts at 0,0
+    // Ensure offset starts at 0,0 before resizing, so Width/Height aren't
+    // constrained by a leftover offset from a previous run.
     FeaturePtr offsetXFeature, offsetYFeature;
     if (camera->GetFeatureByName("OffsetX", offsetXFeature) == VmbErrorSuccess)
         offsetXFeature->SetValue((VmbInt64_t)0);
@@ -430,36 +195,55 @@ int reliability_check()
     if (camera->GetFeatureByName("Width", widthFeature) != VmbErrorSuccess)
     {
         std::cout << "Could not find Width feature\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
     if (camera->GetFeatureByName("Height", heightFeature) != VmbErrorSuccess)
     {
         std::cout << "Could not find Height feature\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
 
     if (widthFeature->SetValue((VmbInt64_t)width) != VmbErrorSuccess)
     {
         std::cout << "Failed to set Width\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
     if (heightFeature->SetValue((VmbInt64_t)height) != VmbErrorSuccess)
     {
         std::cout << "Failed to set Height\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
 
+    // Keep the requested ROI centered within the camera's maximum ROI, so
+    // the measured beam center is relative to the middle of the sensor
+    // rather than whatever offset the camera happened to power on with.
+    if (offsetXFeature && offsetYFeature)
+    {
+        VmbInt64_t widthMin = 0, widthMax = 0;
+        VmbInt64_t heightMin = 0, heightMax = 0;
+        widthFeature->GetRange(widthMin, widthMax);
+        heightFeature->GetRange(heightMin, heightMax);
 
-    double frameCenterX = darkWidth / 2.0;
-    double frameCenterY = darkHeight / 2.0;
+        VmbInt64_t desiredOffsetX = (widthMax - (VmbInt64_t)width) / 2;
+        VmbInt64_t desiredOffsetY = (heightMax - (VmbInt64_t)height) / 2;
+        VmbInt64_t centeredOffsetX = clampToFeatureRange(offsetXFeature, desiredOffsetX);
+        VmbInt64_t centeredOffsetY = clampToFeatureRange(offsetYFeature, desiredOffsetY);
+
+        if (offsetXFeature->SetValue(centeredOffsetX) != VmbErrorSuccess ||
+            offsetYFeature->SetValue(centeredOffsetY) != VmbErrorSuccess)
+        {
+            std::cout << "Warning: failed to set centered ROI offsets; using camera defaults\n";
+        }
+        else
+        {
+            std::cout << "Centered ROI offsets: OffsetX=" << centeredOffsetX
+                      << ", OffsetY=" << centeredOffsetY << "\n";
+        }
+    }
 
     // start the continuous acquisition thread and queue up the buffers
     FrameBuffer frameBuffer;
@@ -469,8 +253,7 @@ int reliability_check()
     if (!startContinuousAcquisition(camera, frameBuffer, observer, acquisitionFrames))
     {
         std::cout << "Failed to start continuous acquisition -- aborting.\n";
-        camera->Close();
-        system.Shutdown();
+        closeCameraAndShutdown();
         return 1;
     }
 
@@ -480,17 +263,16 @@ int reliability_check()
     auto lastSaveTime = std::chrono::steady_clock::now();
     int savedFrameCount = 0;
 
-
-    // Separate log of each settle/switch event and how long resettling took
-    std::string LogFileName = LOGS_DIR + "/events_log_Kp" + ".csv";
-    std::ofstream LogFile(LogFileName);
-    if (!LogFile.is_open())
+    // CSV log of beam position/size for every successfully-fit frame
+    std::string logFileName = LOGS_DIR + "/beam_position_log.csv";
+    std::ofstream logFile(logFileName);
+    if (!logFile.is_open())
     {
-        std::cout << "Warning: Could not open events_log.csv for writing\n";
+        std::cout << "Warning: Could not open " << logFileName << " for writing\n";
     }
     else
     {
-        LogFile << "event,centerX, centerY, sigmaX, sigmaY\n";
+        logFile << "iteration,centerX,centerY,sigmaX,sigmaY\n";
     }
 
     for (int iteration = 1; iteration <= MAX_ITERATIONS; iteration++)
@@ -505,13 +287,10 @@ int reliability_check()
             }
         }
 
-        std::cout << "Waiting 100ms... \n";
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
 
         VmbUint32_t width, height; // actual frame size returned by the camera
         std::vector<unsigned char> signalBuffer; // raw frame from the camera
-        unsigned char minIntensity, maxIntensity; // min/max pixel values in the frame
 
         if (!getLatestFrame(frameBuffer, width, height, signalBuffer, 100))
         {
@@ -556,7 +335,7 @@ int reliability_check()
         int comXi = (int)std::round(comX); // ROUNDED COMX
         int comYi = (int)std::round(comY); // ROUNDED COMY
         
-        // IF COM IT OUSIDE OF ROI, HOLD IT ON BOUNDARY
+        // IF COM IS OUTSIDE OF ROI, HOLD IT ON BOUNDARY
         // NOTE: this might be confusing if beam is well outside ROI but maybe not a big deal?
         if (comXi < 0) comXi = 0;
         if (comXi >= (int)width) comXi = (int)width - 1;
@@ -581,40 +360,34 @@ int reliability_check()
         bool fitXOk = fitGaussianLeastSquares(rowSlice, rowThreshold, centerX, sigmaX, ptsX);
         bool fitYOk = fitGaussianLeastSquares(colSlice, colThreshold, centerY, sigmaY, ptsY);
 
-
         if (fitXOk && fitYOk)
         {
-
-            LogFile << iteration << "," << centerX << "," << centerY << "," << sigmaX << "," << sigmaY << "\n";
-            auto now = std::chrono::steady_clock::now();
+            logFile << iteration << "," << centerX << "," << centerY << "," << sigmaX << "," << sigmaY << "\n";
         }
         else
         {
             std::cout << "Fit failed this iteration (COM: " << comX << ", " << comY << ")\n";
         }
 
-
         // --- Save a frame once per second, into its own folder ---
-        auto now_newest = std::chrono::steady_clock::now();
-        double secondsSinceLastSave = std::chrono::duration<double>(now_newest - lastSaveTime).count();
+        auto now = std::chrono::steady_clock::now();
+        double secondsSinceLastSave = std::chrono::duration<double>(now - lastSaveTime).count();
         if (secondsSinceLastSave >= 1.0)
         {
             savedFrameCount++;
             char filename[64];
             snprintf(filename, sizeof(filename), "live_frame_%04d.pgm", savedFrameCount);
             savePGM(FRAMES_DIR + "/" + filename, corrected, width, height);
-            lastSaveTime = now_newest;
+            lastSaveTime = now;
         }
     }
 
     std::cout << "\nLoop ended. Saved " << savedFrameCount << " frames to " << FRAMES_DIR << "\n";
-    std::cout << "Recorded event(s) in " << (LOGS_DIR + "/settle_events_log.csv") << "\n";
-    
-    stopContinuousAcquisition(camera, acquisitionFrames);
+    std::cout << "Recorded beam position log in " << logFileName << "\n";
 
-    LogFile.close();
-    camera->Close();
-    system.Shutdown();
+    logFile.close();
+    stopContinuousAcquisition(camera, acquisitionFrames);
+    closeCameraAndShutdown();
 
     return 0;
 }

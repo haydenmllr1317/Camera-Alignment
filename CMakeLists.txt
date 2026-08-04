@@ -10,6 +10,7 @@ add_executable(Camera-Alignment
     src/dark_frame.cpp
     src/steering.cpp
     src/utils.cpp
+    src/reliability_check.cpp
 )
 
 add_executable(SettleLogSummary

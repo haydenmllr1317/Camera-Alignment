@@ -16,7 +16,7 @@ const double start_exposure = 300;
 const int SATURATION_TARGET_LOW = 200;
 const int SATURATION_TARGET_HIGH = 235;
 const int SATURATION_MAX_VALUE = 255; // hard ceiling for Mono8
-const int MAX_EXPOSURE_SEARCH_ITERATIONS = 25;
+const int MAX_EXPOSURE_SEARCH_ITERATIONS = 50;
 
 
 
@@ -24,7 +24,7 @@ const int MAX_EXPOSURE_SEARCH_ITERATIONS = 25;
 // within a [min,max] range and at fixed step increments (e.g. multiples of
 // 4 or 8) -- an arbitrary user-typed value can get rejected outright. This
 // rounds a requested value down to the nearest value the camera will accept.
-VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
+static VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
 {
     VmbInt64_t minVal = 0, maxVal = 0, stepVal = 1;
     feature->GetRange(minVal, maxVal);
@@ -37,6 +37,31 @@ VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
     return clamped;
 }
 
+// Some cameras can remain in a stale acquisition state between runs.
+// Reset to a known single-frame-friendly state before snapshot capture.
+static void resetAcquisitionState(CameraPtr camera)
+{
+    FeaturePtr acquisitionStopFeature;
+    if (camera->GetFeatureByName("AcquisitionStop", acquisitionStopFeature) == VmbErrorSuccess)
+        acquisitionStopFeature->RunCommand();
+
+    FeaturePtr acquisitionAbortFeature;
+    if (camera->GetFeatureByName("AcquisitionAbort", acquisitionAbortFeature) == VmbErrorSuccess)
+        acquisitionAbortFeature->RunCommand();
+
+    FeaturePtr acquisitionModeFeature;
+    if (camera->GetFeatureByName("AcquisitionMode", acquisitionModeFeature) == VmbErrorSuccess)
+    {
+        if (acquisitionModeFeature->SetValue("SingleFrame") != VmbErrorSuccess)
+        {
+            // Not all models expose SingleFrame; Continuous is a safe fallback.
+            acquisitionModeFeature->SetValue("Continuous");
+        }
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
 
 double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double startExposure)
 {
@@ -46,9 +71,13 @@ double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double sta
     double lowBound = minExposure;
     double highBound = maxExposure;
     double exposure = startExposure;
+    bool captureFailed = false;
+    int iterationsCompleted = 0;
  
     for (int iter = 0; iter < MAX_EXPOSURE_SEARCH_ITERATIONS; iter++)
     {
+        iterationsCompleted = iter + 1;
+
         VmbErrorType setErr = exposureFeature->SetValue(exposure);
         if (setErr != VmbErrorSuccess)
         {   
@@ -68,8 +97,15 @@ double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double sta
         VmbUint32_t width, height;
         if (!captureFrame(camera, width, height, buffer, minIntensity, maxIntensity))
         {
-            std::cout << " Warning: capture failed during exposure auto-tune, keeping current exposure\n";
-            break;
+            std::cout << " Warning: capture failed during exposure auto-tune; resetting acquisition state and retrying once\n";
+            resetAcquisitionState(camera);
+
+            if (!captureFrame(camera, width, height, buffer, minIntensity, maxIntensity))
+            {
+                captureFailed = true;
+                std::cout << " Warning: retry capture also failed during exposure auto-tune, keeping current exposure\n";
+                break;
+            }
         }
  
         std::cout << " [auto-exposure] exposure=" << exposure << " us -> peak intensity="
@@ -100,10 +136,20 @@ double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double sta
             exposure = (exposure + highBound) / 2.0;
         }
     }
- 
-    std::cout << " Auto-exposure search did not fully converge within "
-    << MAX_EXPOSURE_SEARCH_ITERATIONS << " iterations; using best value found: "
-    << exposure << " us\n";
+
+    if (captureFailed)
+    {
+        std::cout << " Auto-exposure search aborted due to frame timeout after "
+                  << iterationsCompleted << " iteration(s); using last camera-applied exposure: "
+                  << exposure << " us\n";
+    }
+    else
+    {
+        std::cout << " Auto-exposure search did not fully converge within "
+                  << MAX_EXPOSURE_SEARCH_ITERATIONS << " iterations; using best value found: "
+                  << exposure << " us\n";
+    }
+
     return exposure;
 }
 
@@ -195,6 +241,31 @@ int calibrate()
         return 1;
     }
 
+    // Keep the requested ROI centered within the camera's maximum ROI.
+    if (offsetXFeature && offsetYFeature)
+    {
+        VmbInt64_t widthMin = 0, widthMax = 0;
+        VmbInt64_t heightMin = 0, heightMax = 0;
+        widthFeature->GetRange(widthMin, widthMax);
+        heightFeature->GetRange(heightMin, heightMax);
+
+        VmbInt64_t desiredOffsetX = (widthMax - clampedWidth) / 2;
+        VmbInt64_t desiredOffsetY = (heightMax - clampedHeight) / 2;
+        VmbInt64_t centeredOffsetX = clampToFeatureRange(offsetXFeature, desiredOffsetX);
+        VmbInt64_t centeredOffsetY = clampToFeatureRange(offsetYFeature, desiredOffsetY);
+
+        if (offsetXFeature->SetValue(centeredOffsetX) != VmbErrorSuccess ||
+            offsetYFeature->SetValue(centeredOffsetY) != VmbErrorSuccess)
+        {
+            std::cout << "Warning: failed to set centered ROI offsets; using camera defaults\n";
+        }
+        else
+        {
+            std::cout << "Centered ROI offsets: OffsetX=" << centeredOffsetX
+                      << ", OffsetY=" << centeredOffsetY << "\n";
+        }
+    }
+
     // --- Make sure exposure is actually under manual control ---
     // Many Allied Vision cameras boot with ExposureAuto = Continuous, which
     // will silently override any ExposureTimeAbs value set below on the
@@ -225,6 +296,21 @@ int calibrate()
         whiteBalAutoFeature->SetValue("Off");
     }
 
+    // Force free-running acquisition for auto-tune snapshots.
+    // If TriggerMode stays On, AcquireSingleImage can block until an external trigger arrives.
+    FeaturePtr triggerModeFeature;
+    if (camera->GetFeatureByName("TriggerMode", triggerModeFeature) == VmbErrorSuccess)
+    {
+        if (triggerModeFeature->SetValue("Off") != VmbErrorSuccess)
+        {
+            std::cout << "Warning: could not set TriggerMode=Off; frame capture may timeout if external trigger is required\n";
+        }
+        else
+        {
+            std::cout << "TriggerMode set to Off for calibration capture\n";
+        }
+    }
+
     // --- Set exposure to minimum ---
     FeaturePtr exposureFeature;
     VmbErrorType featErr = camera->GetFeatureByName("ExposureTimeAbs", exposureFeature);
@@ -242,6 +328,8 @@ int calibrate()
 
     std::cout << "Auto-tuning exposure to target peak intensity "
               <<SATURATION_TARGET_LOW << "-" << SATURATION_TARGET_HIGH << "...\n";
+
+    resetAcquisitionState(camera);
     
     double actualExposure = autoTuneExposure(camera, exposureFeature, start_exposure);
     std::cout << "Auto-tuned exposure time: " << actualExposure << " us\n";
@@ -254,6 +342,8 @@ int calibrate()
     std::vector<VmbUchar_t> buffer;
     VmbUchar_t minIntensity, maxIntensity;
     VmbUint32_t capturedWidth, capturedHeight;
+
+    resetAcquisitionState(camera);
 
     if (!captureFrame(camera, capturedWidth, capturedHeight, buffer, minIntensity, maxIntensity))
     {

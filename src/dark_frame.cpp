@@ -11,6 +11,19 @@
 
 using namespace AVT::VmbAPI;
 
+static VmbInt64_t clampToFeatureRange(FeaturePtr feature, VmbInt64_t requested)
+{
+    VmbInt64_t minVal = 0, maxVal = 0, stepVal = 1;
+    feature->GetRange(minVal, maxVal);
+    feature->GetIncrement(stepVal);
+    if (stepVal <= 0) stepVal = 1;
+
+    VmbInt64_t clamped = std::max(minVal, std::min(maxVal, requested));
+    VmbInt64_t steps = (clamped - minVal) / stepVal;
+    clamped = minVal + steps * stepVal;
+    return clamped;
+}
+
 
 int darkFrame()
 {
@@ -117,6 +130,31 @@ int darkFrame()
         camera->Close();
         system.Shutdown();
         return 1;
+    }
+
+    // Keep the requested ROI centered within the camera's maximum ROI.
+    if (offsetXFeature && offsetYFeature)
+    {
+        VmbInt64_t widthMin = 0, widthMax = 0;
+        VmbInt64_t heightMin = 0, heightMax = 0;
+        widthFeature->GetRange(widthMin, widthMax);
+        heightFeature->GetRange(heightMin, heightMax);
+
+        VmbInt64_t desiredOffsetX = (widthMax - (VmbInt64_t)width) / 2;
+        VmbInt64_t desiredOffsetY = (heightMax - (VmbInt64_t)height) / 2;
+        VmbInt64_t centeredOffsetX = clampToFeatureRange(offsetXFeature, desiredOffsetX);
+        VmbInt64_t centeredOffsetY = clampToFeatureRange(offsetYFeature, desiredOffsetY);
+
+        if (offsetXFeature->SetValue(centeredOffsetX) != VmbErrorSuccess ||
+            offsetYFeature->SetValue(centeredOffsetY) != VmbErrorSuccess)
+        {
+            std::cout << "Warning: failed to set centered ROI offsets; using camera defaults\n";
+        }
+        else
+        {
+            std::cout << "Centered ROI offsets: OffsetX=" << centeredOffsetX
+                      << ", OffsetY=" << centeredOffsetY << "\n";
+        }
     }
 
     // --- Capture dark frame ---
