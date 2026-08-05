@@ -36,19 +36,12 @@ const std::string LOGS_DIR   = "output/logs";
 // values actually used by the control loop are read from stdin in
 // main() (see promptForDouble / the PID + target setup block).
 // ---------------------------------------------------------------------
-const double PIXEL_TOLERANCE      = 1.0;    // px; below this, don't bother moving (deadband)
+const double PIXEL_TOLERANCE      = 0.5;    // px; below this, don't bother moving (deadband)
 const long   MAX_STEPS_PER_MOVE   = 5000;   // clamp so a bad fit/integral spike can't slam the stage
 const int    MOTION_TIMEOUT_MS    = 15000;  // how long to wait for a move to finish before giving up
-const char*  CALIBRATION_MATRIX_FILE = "steering_calibration_matrix.txt";
-const long   DEFAULT_CALIBRATION_STEPS_AXIS1 = 200;
-const long   DEFAULT_CALIBRATION_STEPS_AXIS2 = 200;
-const int    CALIBRATION_SETTLE_MS = 300;
-const double MIN_CALIBRATION_PIXEL_SHIFT = 0.5;
-const double MIN_CALIBRATION_DETERMINANT = 1e-9;
 
 // Default PID gains operate on pixel error -> desired pixel correction.
-// That correction is converted to motor steps through the inverse of the
-// measured calibration matrix below.
+// In this build, we assume camera pixels map 1:1 to picomotor steps.
 const double DEFAULT_PID_KPX = 1.05;
 const double DEFAULT_PID_KIX = 0.0;
 const double DEFAULT_PID_KDX = 0.0;
@@ -325,14 +318,6 @@ struct BeamMeasurement
     double sigmaY = 0.0;
 };
 
-struct CalibrationMatrix
-{
-    double m11 = 0.0;
-    double m12 = 0.0;
-    double m21 = 0.0;
-    double m22 = 0.0;
-};
-
 // Which axis (or axes) the control loop should actually be allowed to
 // move this run. Lets you PID-tune one axis at a time -- the beam center
 // and PID output for the un-tuned axis are still computed and logged
@@ -497,73 +482,6 @@ bool isSelectedDirectionLeg(int targetIdx, TuneDirection direction)
     return (direction == TuneDirection::Forward) ? (targetIdx == 1) : (targetIdx == 0);
 }
 
-void printCalibrationMatrix(const CalibrationMatrix& matrix)
-{
-    std::cout << "[" << matrix.m11 << ", " << matrix.m12 << "]\n"
-              << "[" << matrix.m21 << ", " << matrix.m22 << "]\n";
-}
-
-bool loadCalibrationMatrix(const std::string& filename, CalibrationMatrix& outMatrix)
-{
-    std::ifstream file(filename);
-    if (!file.is_open()) return false;
-
-    bool foundM11 = false, foundM12 = false, foundM21 = false, foundM22 = false;
-    std::string line;
-    while (std::getline(file, line))
-    {
-        std::istringstream iss(line);
-        std::string key, valueStr;
-        if (!std::getline(iss, key, '=') || !std::getline(iss, valueStr)) continue;
-
-        double value = 0.0;
-        try
-        {
-            value = std::stod(valueStr);
-        }
-        catch (...)
-        {
-            continue;
-        }
-
-        if (key == "m11") { outMatrix.m11 = value; foundM11 = true; }
-        else if (key == "m12") { outMatrix.m12 = value; foundM12 = true; }
-        else if (key == "m21") { outMatrix.m21 = value; foundM21 = true; }
-        else if (key == "m22") { outMatrix.m22 = value; foundM22 = true; }
-    }
-
-    return foundM11 && foundM12 && foundM21 && foundM22;
-}
-
-bool saveCalibrationMatrix(const std::string& filename, const CalibrationMatrix& matrix)
-{
-    std::ofstream file(filename);
-    if (!file.is_open())
-    {
-        std::cout << "Failed to open " << filename << " for writing\n";
-        return false;
-    }
-
-    file << "m11=" << matrix.m11 << "\n";
-    file << "m12=" << matrix.m12 << "\n";
-    file << "m21=" << matrix.m21 << "\n";
-    file << "m22=" << matrix.m22 << "\n";
-    return true;
-}
-
-bool invertCalibrationMatrix(const CalibrationMatrix& matrix, CalibrationMatrix& outInverse)
-{
-    double det = matrix.m11 * matrix.m22 - matrix.m12 * matrix.m21;
-    if (std::abs(det) < MIN_CALIBRATION_DETERMINANT) return false;
-
-    double invDet = 1.0 / det;
-    outInverse.m11 =  matrix.m22 * invDet;
-    outInverse.m12 = -matrix.m12 * invDet;
-    outInverse.m21 = -matrix.m21 * invDet;
-    outInverse.m22 =  matrix.m11 * invDet;
-    return true;
-}
-
 bool moveAxisAndWait(PicomotorController& pico, int axis, long steps)
 {
     if (steps == 0) return true;
@@ -573,184 +491,6 @@ bool moveAxisAndWait(PicomotorController& pico, int axis, long steps)
         return false;
     }
     return pico.waitForMotionDone(axis, MOTION_TIMEOUT_MS);
-}
-
-bool measureBeamCenter(FrameBuffer& frameBuffer,
-                       const std::vector<unsigned char>& darkBuffer,
-                       int darkWidth,
-                       int darkHeight,
-                       BeamMeasurement& outMeasurement)
-{
-    VmbUint32_t width, height;
-    std::vector<unsigned char> signalBuffer;
-    if (!getLatestFrame(frameBuffer, width, height, signalBuffer, 200))
-    {
-        std::cout << "Timeout waiting for frame during calibration/measurement\n";
-        return false;
-    }
-
-    if ((int)width != darkWidth || (int)height != darkHeight)
-    {
-        std::cout << "Frame size mismatch with dark frame during calibration/measurement\n";
-        return false;
-    }
-
-    std::vector<unsigned char> corrected(signalBuffer.size());
-    for (size_t i = 0; i < signalBuffer.size(); i++)
-    {
-        int diff = (int)signalBuffer[i] - (int)darkBuffer[i];
-        if (diff < 0) diff = 0;
-        corrected[i] = (unsigned char)diff;
-    }
-
-    double sumX = 0.0, sumY = 0.0, sumIntensity = 0.0;
-    for (int y = 0; y < (int)height; y++)
-        for (int x = 0; x < (int)width; x++)
-        {
-            double val = corrected[y * width + x];
-            sumX += x * val;
-            sumY += y * val;
-            sumIntensity += val;
-        }
-
-    if (sumIntensity == 0.0)
-    {
-        std::cout << "Frame is entirely zero intensity during calibration/measurement\n";
-        return false;
-    }
-
-    double comX = sumX / sumIntensity;
-    double comY = sumY / sumIntensity;
-    int comXi = (int)std::round(comX);
-    int comYi = (int)std::round(comY);
-
-    if (comXi < 0) comXi = 0;
-    if (comXi >= (int)width) comXi = (int)width - 1;
-    if (comYi < 0) comYi = 0;
-    if (comYi >= (int)height) comYi = (int)height - 1;
-
-    std::vector<double> rowSlice, colSlice;
-    rowSlice.reserve(width);
-    colSlice.reserve(height);
-    for (int x = 0; x < (int)width; x++)
-        rowSlice.push_back((double)corrected[comYi * width + x]);
-    for (int y = 0; y < (int)height; y++)
-        colSlice.push_back((double)corrected[y * width + comXi]);
-
-    int rowPeakIdx = findPeakIndex(rowSlice);
-    int colPeakIdx = findPeakIndex(colSlice);
-    double rowThreshold = rowSlice[rowPeakIdx] * 0.05;
-    double colThreshold = colSlice[colPeakIdx] * 0.05;
-
-    double centerX, sigmaX, centerY, sigmaY;
-    int ptsX, ptsY;
-    bool fitXOk = fitGaussianLeastSquares(rowSlice, rowThreshold, centerX, sigmaX, ptsX);
-    bool fitYOk = fitGaussianLeastSquares(colSlice, colThreshold, centerY, sigmaY, ptsY);
-    if (!fitXOk || !fitYOk)
-    {
-        std::cout << "Gaussian fit failed during calibration/measurement\n";
-        return false;
-    }
-
-    outMeasurement.centerX = centerX;
-    outMeasurement.centerY = centerY;
-    outMeasurement.sigmaX = sigmaX;
-    outMeasurement.sigmaY = sigmaY;
-    return true;
-}
-
-bool measureAxisCalibrationColumn(FrameBuffer& frameBuffer,
-                                  const std::vector<unsigned char>& darkBuffer,
-                                  int darkWidth,
-                                  int darkHeight,
-                                  PicomotorController& pico,
-                                  int axis,
-                                  long steps,
-                                  const BeamMeasurement& baseline,
-                                  double& outDxPerStep,
-                                  double& outDyPerStep)
-{
-    if (!moveAxisAndWait(pico, axis, steps)) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(CALIBRATION_SETTLE_MS));
-
-    BeamMeasurement movedMeasurement;
-    if (!measureBeamCenter(frameBuffer, darkBuffer, darkWidth, darkHeight, movedMeasurement))
-        return false;
-
-    double deltaX = movedMeasurement.centerX - baseline.centerX;
-    double deltaY = movedMeasurement.centerY - baseline.centerY;
-    if (std::sqrt(deltaX * deltaX + deltaY * deltaY) < MIN_CALIBRATION_PIXEL_SHIFT)
-    {
-        std::cout << "Calibration move on axis " << axis << " shifted the beam by only "
-                  << std::sqrt(deltaX * deltaX + deltaY * deltaY)
-                  << " px; increase the calibration step size and try again.\n";
-        return false;
-    }
-
-    outDxPerStep = deltaX / (double)steps;
-    outDyPerStep = deltaY / (double)steps;
-
-    std::cout << "Axis " << axis << " calibration move: dBeam=(" << deltaX << ", " << deltaY
-              << ") px for " << steps << " steps\n";
-
-    if (!moveAxisAndWait(pico, axis, -steps)) return false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(CALIBRATION_SETTLE_MS));
-    return true;
-}
-
-bool runCalibration(FrameBuffer& frameBuffer,
-                    const std::vector<unsigned char>& darkBuffer,
-                    int darkWidth,
-                    int darkHeight,
-                    PicomotorController& pico,
-                    CalibrationMatrix& outMatrix)
-{
-    std::cout << "\n--- Beam-to-motor calibration ---\n";
-    std::cout << "The program will move each motor axis, measure how the beam shifts,\n"
-              << "and build a 2x2 matrix that maps motor steps to beam motion in pixels.\n";
-
-    long axis1Steps = RunConfig::CALIBRATION_STEPS_AXIS1;
-    long axis2Steps = RunConfig::CALIBRATION_STEPS_AXIS2;
-    std::cout << "Using configured calibration steps: axis1=" << axis1Steps
-              << ", axis2=" << axis2Steps << "\n";
-    if (axis1Steps == 0 || axis2Steps == 0)
-    {
-        std::cout << "Calibration step counts must be non-zero.\n";
-        return false;
-    }
-
-    BeamMeasurement baseline;
-    if (!measureBeamCenter(frameBuffer, darkBuffer, darkWidth, darkHeight, baseline))
-        return false;
-
-    std::cout << "Baseline beam center: (" << baseline.centerX << ", " << baseline.centerY << ")\n";
-
-    if (!measureAxisCalibrationColumn(frameBuffer, darkBuffer, darkWidth, darkHeight,
-                                      pico, 1, axis1Steps, baseline, outMatrix.m11, outMatrix.m21))
-    {
-        return false;
-    }
-
-    if (!measureBeamCenter(frameBuffer, darkBuffer, darkWidth, darkHeight, baseline))
-        return false;
-
-    if (!measureAxisCalibrationColumn(frameBuffer, darkBuffer, darkWidth, darkHeight,
-                                      pico, 2, axis2Steps, baseline, outMatrix.m12, outMatrix.m22))
-    {
-        return false;
-    }
-
-    double determinant = outMatrix.m11 * outMatrix.m22 - outMatrix.m12 * outMatrix.m21;
-    if (std::abs(determinant) < MIN_CALIBRATION_DETERMINANT)
-    {
-        std::cout << "Calibration matrix is singular or nearly singular; determinant="
-                  << determinant << "\n";
-        return false;
-    }
-
-    std::cout << "Measured calibration matrix (beam px per motor step):\n";
-    printCalibrationMatrix(outMatrix);
-    return true;
 }
 
 int steer()
@@ -939,47 +679,7 @@ int steer()
         disconnectPicoAndShutdown();
     };
 
-    CalibrationMatrix calibrationMatrix;
-    CalibrationMatrix inverseCalibrationMatrix;
-    bool haveCalibration = false;
-
-    if (fs::exists(CALIBRATION_MATRIX_FILE) && loadCalibrationMatrix(CALIBRATION_MATRIX_FILE, calibrationMatrix))
-    {
-        std::cout << "\nFound saved calibration matrix in " << CALIBRATION_MATRIX_FILE << ":\n";
-        printCalibrationMatrix(calibrationMatrix);
-        haveCalibration = RunConfig::USE_SAVED_CALIBRATION_MATRIX;
-        std::cout << "Using runtime config: USE_SAVED_CALIBRATION_MATRIX="
-                  << (RunConfig::USE_SAVED_CALIBRATION_MATRIX ? "true" : "false") << "\n";
-    }
-
-    if (!haveCalibration)
-    {
-        if (!runCalibration(frameBuffer, darkBuffer, darkWidth, darkHeight, pico, calibrationMatrix))
-        {
-            std::cout << "Calibration failed -- aborting steering run.\n";
-            stopAcquisitionAndShutdown();
-            return 1;
-        }
-
-        if (!saveCalibrationMatrix(CALIBRATION_MATRIX_FILE, calibrationMatrix))
-        {
-            std::cout << "Warning: calibration succeeded, but saving the matrix failed.\n";
-        }
-        else
-        {
-            std::cout << "Saved calibration matrix to " << CALIBRATION_MATRIX_FILE << "\n";
-        }
-    }
-
-    if (!invertCalibrationMatrix(calibrationMatrix, inverseCalibrationMatrix))
-    {
-        std::cout << "Calibration matrix could not be inverted; re-run calibration with larger, non-degenerate moves.\n";
-        stopAcquisitionAndShutdown();
-        return 1;
-    }
-
-    std::cout << "Inverse calibration matrix (motor steps per beam pixel):\n";
-    printCalibrationMatrix(inverseCalibrationMatrix);
+    std::cout << "Using direct offset-to-step mapping (1 camera pixel = 1 picomotor step).\n";
 
     // -------------------------------------------------------------
     // --- Ask the user for PER-AXIS PID gains, and for how far    ---
@@ -1031,15 +731,15 @@ int steer()
     std::cout << "Tuning axis: " << tuningAxisLabel(tuningAxis) << "\n";
     std::cout << "Logging direction: " << tuneDirectionLabel(tuneDirection) << "\n";
 
-    std::cout << "\nCamera + Picomotor configured. Starting closed-loop centering.\n";
-    std::cout << "Press 'q' at any time to stop.\n\n";
-
     if (RunConfig::PROMPT_BEFORE_PID_START)
     {
         std::cout << "Press Enter to begin PID loop...";
         std::string beginLine;
         std::getline(std::cin, beginLine);
     }
+
+    std::cout << "\nCamera + Picomotor configured. Starting closed-loop centering.\n";
+    std::cout << "Press 'q' at any time to stop.\n\n";
 
     PIDController pidX(pidKpX, pidKiX, pidKdX, PID_INTEGRAL_LIMIT);
     PIDController pidY(pidKpY, pidKiY, pidKdY, PID_INTEGRAL_LIMIT);
@@ -1063,20 +763,23 @@ int steer()
                            (tuningAxis == TuningAxis::YOnly) ? "Y" : "XY";
     std::string directionTag = tuneDirectionLabel(tuneDirection);
     std::string logTag = axisTag + "_" + directionTag;
-    std::ofstream logFile(LOGS_DIR + "/beam_position_log_" + std::to_string(deltaX) + "_" + std::to_string(deltaY)
-                          + "_CALIBRATED_" + logTag + ".csv");
+    std::string pidTag = "_KX_" + std::to_string(pidKpX) + "_" + std::to_string(pidKiX) + "_" + std::to_string(pidKdX)
+                       + "_KY_" + std::to_string(pidKpY) + "_" + std::to_string(pidKiY) + "_" + std::to_string(pidKdY);
+    std::string beamLogFileName = LOGS_DIR + "/beam_position_log_" + std::to_string(deltaX) + "_" + std::to_string(deltaY)
+                                + "_DIRECT_" + logTag + pidTag + ".csv";
+    std::ofstream logFile(beamLogFileName);
     if (!logFile.is_open())
     {
-        std::cout << "Warning: Could not open beam_position_log_" << deltaX << "_" << deltaY << "_CALIBRATED_" << logTag << ".csv for writing\n";
+        std::cout << "Warning: Could not open " << beamLogFileName << " for writing\n";
     }
     else
     {
-        logFile << "iteration,targetIdx,targetX,targetY,offsetX,realOffsetX,offsetY,realOffsetY,sigmaX,sigmaY,step1,step2,moved,axis1DurationMs,axis2DurationMs,selectedDirectionLeg\n";
+        logFile << "iteration,targetIdx,targetX,targetY,offsetX,offsetY,sigmaX,sigmaY,step1,step2,moved,axis1DurationMs,axis2DurationMs,selectedDirectionLeg\n";
     }
 
     // Separate log of each settle/switch event and how long resettling took
     std::string settleLogFileName = LOGS_DIR + "/settle_events_log_" + std::to_string(deltaX) + "_" + std::to_string(deltaY)
-                                    + "_CALIBRATED_" + logTag + ".csv";
+                                    + "_DIRECT_" + logTag + pidTag + ".csv";
     std::ofstream settleLogFile(settleLogFileName);
     if (!settleLogFile.is_open())
     {
@@ -1109,6 +812,10 @@ int steer()
             std::cout << "Timeout waiting for frame from camera, skipping iteration\n";
             continue;
         }
+
+        std::chrono::steady_clock::time_point captureEndTime = std::chrono::steady_clock::now();
+        auto captureDurationMs = std::chrono::duration<double, std::milli>(captureEndTime - frameStartTime).count();
+        std::cout << "Frame captured in " << captureDurationMs << " ms\n";
 
         if ((int)width != darkWidth || (int)height != darkHeight)
         {
@@ -1191,7 +898,7 @@ int steer()
         long step1 = 0, step2 = 0;
         bool moved = false;
         long axis1DurationMs = 0, axis2DurationMs = 0;
-        double offsetX = 0.0, offsetY = 0.0, realOffsetX = 0.0, realOffsetY = 0.0;
+        double offsetX = 0.0, offsetY = 0.0;
 
         double curTargetX = targetX[currentTargetIdx];
         double curTargetY = targetY[currentTargetIdx];
@@ -1223,46 +930,10 @@ int steer()
             offsetX = centerX - curTargetX;
             offsetY = centerY - curTargetY;
 
-            double inverseCalMatDeterminant = inverseCalibrationMatrix.m11 * inverseCalibrationMatrix.m22
-                                             - inverseCalibrationMatrix.m12 * inverseCalibrationMatrix.m21;
-            if (std::abs(inverseCalMatDeterminant) < MIN_CALIBRATION_DETERMINANT)
-            {
-                std::cerr << "Error: Calibration matrix determinant too small\n";
-                return -1;
-            }
-
-            // "real" offsets: the requested pixel move for each axis is scaled
-            // down by how "pure" that axis's effect is on its own motor
-            // (i.e. how much the other axis's motor would otherwise have to
-            // fight crosstalk to hit it exactly). This keeps the settle
-            // check honest when one motor axis has to compensate for the
-            // other's cross-coupling. Column 1 of the inverse calibration
-            // matrix (m11, m21) is X's effect on the two motor axes; column 2
-            // (m12, m22) is Y's.
-            double realRatioX = std::abs(inverseCalibrationMatrix.m11)
-                / std::sqrt(inverseCalibrationMatrix.m11 * inverseCalibrationMatrix.m11
-                          + inverseCalibrationMatrix.m21 * inverseCalibrationMatrix.m21);
-            double realRatioY = std::abs(inverseCalibrationMatrix.m22)
-                / std::sqrt(inverseCalibrationMatrix.m22 * inverseCalibrationMatrix.m22
-                          + inverseCalibrationMatrix.m12 * inverseCalibrationMatrix.m12);
-
-            std::cout << "Real axis ratios: X=" << realRatioX << " Y=" << realRatioY << "\n";
-            
-            double realDeltaX = realRatioX * deltaX;
-            double realDeltaY = realRatioY * deltaY;
-
-            double realTargetX[2] = { frameCenterX, frameCenterX + realDeltaX };
-            double realTargetY[2] = { frameCenterY, frameCenterY + realDeltaY };
-            double realCurTargetX = realTargetX[currentTargetIdx];
-            double realCurTargetY = realTargetY[currentTargetIdx];
-
-            realOffsetX = centerX - realCurTargetX;
-            realOffsetY = centerY - realCurTargetY;
-
             // Only the axis/axes actually being tuned this run count toward
             // the "settled" decision -- see TuningAxis.
-            bool xInTolerance = (tuningAxis == TuningAxis::YOnly) || (std::abs(realOffsetX) < PIXEL_TOLERANCE);
-            bool yInTolerance = (tuningAxis == TuningAxis::XOnly) || (std::abs(realOffsetY) < PIXEL_TOLERANCE);
+            bool xInTolerance = (tuningAxis == TuningAxis::YOnly) || (std::abs(offsetX) < PIXEL_TOLERANCE);
+            bool yInTolerance = (tuningAxis == TuningAxis::XOnly) || (std::abs(offsetY) < PIXEL_TOLERANCE);
 
             if (xInTolerance && yInTolerance)
             {
@@ -1280,9 +951,13 @@ int steer()
                                 << " (" << curTargetX << ", " << curTargetY << ") in "
                                 << resettleSeconds << " s\n";
 
-                    settleEventCount++;
-                    settleLogFile << settleEventCount << "," << currentTargetIdx << ","
-                                  << curTargetX << "," << curTargetY << "," << resettleSeconds << "\n";
+                    bool selectedDirectionLeg = isSelectedDirectionLeg(currentTargetIdx, tuneDirection);
+                    if (selectedDirectionLeg)
+                    {
+                        settleEventCount++;
+                        settleLogFile << settleEventCount << "," << currentTargetIdx << ","
+                                      << curTargetX << "," << curTargetY << "," << resettleSeconds << "\n";
+                    }
                 }
                 else
                 {
@@ -1328,13 +1003,11 @@ int steer()
                 // commanded steps for a non-tuned axis are zeroed below.
                 double pidOutX = pidX.compute(offsetX, dt);
                 double pidOutY = pidY.compute(offsetY, dt);
-                double correctionPxX = -pidOutX;
-                double correctionPxY = -pidOutY;
+                double correctionPxX = pidOutX;
+                double correctionPxY = pidOutY;
 
-                double stepF1 = inverseCalibrationMatrix.m11 * correctionPxX
-                              + inverseCalibrationMatrix.m12 * correctionPxY;
-                double stepF2 = inverseCalibrationMatrix.m21 * correctionPxX
-                              + inverseCalibrationMatrix.m22 * correctionPxY;
+                double stepF1 = correctionPxX;
+                double stepF2 = correctionPxY;
 
                 step1 = (long)std::round(stepF1);
                 step2 = (long)std::round(stepF2);
@@ -1356,7 +1029,7 @@ int steer()
                     // move on the other -- but always command both when both
                     // are non-zero, rather than only ever moving one axis.
                     bool axis1First = std::abs(step1) >= std::abs(step2);
-                    std::cout << "[Iter " << iteration << "] Commanding calibrated move, axis order "
+                    std::cout << "[Iter " << iteration << "] Commanding direct move, axis order "
                               << (axis1First ? "1 then 2" : "2 then 1") << "\n";
 
                     auto runAxisMove = [&](int axis, long steps, long& durationMs)
@@ -1376,19 +1049,17 @@ int steer()
                     if (axis1First)
                     {
                         runAxisMove(1, step1, axis1DurationMs);
-                        //runAxisMove(2, step2, axis2DurationMs);
                     }
                     else
                     {
                         runAxisMove(2, step2, axis2DurationMs);
-                        //runAxisMove(1, step1, axis1DurationMs);
                     }
                 }
             }
 
             bool selectedDirectionLeg = isSelectedDirectionLeg(logTargetIdx, tuneDirection);
             logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY << ","
-                     << offsetX << "," << realOffsetX << "," << offsetY << "," << realOffsetY << ","
+                     << offsetX << "," << offsetY << ","
                      << sigmaX << "," << sigmaY << "," << step1 << "," << step2 << ","
                      << (moved ? 1 : 0) << "," << axis1DurationMs << "," << axis2DurationMs << ","
                      << (selectedDirectionLeg ? 1 : 0) << "\n";
@@ -1398,7 +1069,7 @@ int steer()
             std::cout << "Fit failed this iteration (COM: " << comX << ", " << comY << ")\n";
             bool selectedDirectionLeg = isSelectedDirectionLeg(logTargetIdx, tuneDirection);
             logFile << iteration << "," << logTargetIdx << "," << curTargetX << "," << curTargetY
-                     << ",,,,,,,,0,0,0,," << (selectedDirectionLeg ? 1 : 0) << "\n";
+                     << ",,,,,,0,0,0,0,0," << (selectedDirectionLeg ? 1 : 0) << "\n";
         }
 
         // --- Save a frame once per second, into its own folder ---

@@ -25,7 +25,8 @@ bool loadParams(const std::string& filename, double& exposureTime, int& outWidth
 
 // 6-param version with intensity tracking
 bool captureFrame(CameraPtr camera, VmbUint32_t& outWidth, VmbUint32_t& outHeight,
-                   std::vector<VmbUchar_t>& outBuffer, VmbUchar_t& outMin, VmbUchar_t& outMax); 
+                   std::vector<VmbUchar_t>& outBuffer, VmbUchar_t& outMin, VmbUchar_t& outMax,
+                   std::string* outFailureReason = nullptr);
 
 bool loadPGM(const std::string& filename, std::vector<unsigned char>& buffer,
              int& width, int& height);

@@ -103,7 +103,7 @@ double autoTuneExposure(CameraPtr camera, FeaturePtr exposureFeature, double sta
     exposureFeature->GetRange(minExposure, maxExposure);
  
     double lowBound = minExposure;
-    double highBound = maxExposure;
+    double highBound = (double) 1000.0; // arbitrary high value to start the search
     double exposure = startExposure;
     bool captureFailed = false;
     int iterationsCompleted = 0;

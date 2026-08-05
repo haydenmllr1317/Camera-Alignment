@@ -254,14 +254,18 @@ int darkFrame()
     VmbUint32_t uWidth = (VmbUint32_t)width, uHeight = (VmbUint32_t)height;
     std::vector<VmbUchar_t> darkBuffer;
     VmbUchar_t darkMin, darkMax;
+    std::string captureFailureReason;
 
     resetAcquisitionState(camera);
     exposureFeature->SetValue(exposureTime);
     printCaptureExposureGain(camera, "dark frame");
 
-    if (!captureFrame(camera, uWidth, uHeight, darkBuffer, darkMin, darkMax))
+    if (!captureFrame(camera, uWidth, uHeight, darkBuffer, darkMin, darkMax, &captureFailureReason))
     {
-        std::cout << "Dark frame capture failed\n";
+        std::cout << "Dark frame capture failed";
+        if (!captureFailureReason.empty())
+            std::cout << ": " << captureFailureReason;
+        std::cout << "\n";
         camera->Close();
         system.Shutdown();
         return 1;
@@ -282,9 +286,12 @@ int darkFrame()
     exposureFeature->SetValue(exposureTime);
     printCaptureExposureGain(camera, "signal frame");
 
-    if (!captureFrame(camera, uWidth, uHeight, signalBuffer, signalMin, signalMax))
+    if (!captureFrame(camera, uWidth, uHeight, signalBuffer, signalMin, signalMax, &captureFailureReason))
     {
-        std::cout << "Signal frame capture failed\n";
+        std::cout << "Signal frame capture failed";
+        if (!captureFailureReason.empty())
+            std::cout << ": " << captureFailureReason;
+        std::cout << "\n";
         camera->Close();
         system.Shutdown();
         return 1;

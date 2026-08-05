@@ -1,5 +1,5 @@
-ExposureTime=1160.47
+ExposureTime=343.753
 Width=96
 Height=100
 MinIntensity=1
-MaxIntensity=231
+MaxIntensity=225

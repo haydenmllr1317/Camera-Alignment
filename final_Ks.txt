@@ -1,5 +1,11 @@
 X_Forward:
-Kp
-Ki
+Kp = 24.9
 
 X_Backward:
+Kp = 21.5
+
+Y_Forward:
+Kp = 37.0
+
+Y_Backward:
+Kp = 32.8

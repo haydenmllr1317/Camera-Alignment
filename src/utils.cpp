@@ -116,13 +116,18 @@ bool loadParams(const std::string& filename, double& exposureTime, int& outWidth
 }
 
 bool captureFrame(CameraPtr camera, VmbUint32_t& outWidth, VmbUint32_t& outHeight,
-                   std::vector<VmbUchar_t>& outBuffer, VmbUchar_t& outMin, VmbUchar_t& outMax)
+                   std::vector<VmbUchar_t>& outBuffer, VmbUchar_t& outMin, VmbUchar_t& outMax,
+                   std::string* outFailureReason)
 {
+    if (outFailureReason) outFailureReason->clear();
+
     FramePtr frame; // Create a frame object
     std::chrono::steady_clock::time_point before_capture = std::chrono::steady_clock::now();
     VmbErrorType err = camera->AcquireSingleImage(frame, 5000); // Acquire a single image with a timeout of 5000 ms
     if (err != VmbErrorSuccess)
     {
+        if (outFailureReason)
+            *outFailureReason = "AcquireSingleImage failed, error code: " + std::to_string((int)err);
         std::cout << "Frame acquisition failed, error code: " << err << "\n";
         return false;
     }
@@ -134,6 +139,8 @@ bool captureFrame(CameraPtr camera, VmbUint32_t& outWidth, VmbUint32_t& outHeigh
     frame->GetReceiveStatus(status); // Check the status of the received frame
     if (status != VmbFrameStatusComplete)
     {
+        if (outFailureReason)
+            *outFailureReason = "Incomplete frame status: " + std::to_string((int)status);
         std::cout << "Incomplete frame received\n";
         return false;
     }
@@ -142,6 +149,8 @@ bool captureFrame(CameraPtr camera, VmbUint32_t& outWidth, VmbUint32_t& outHeigh
     frame->GetPixelFormat(pixelFormat);
     if (pixelFormat != VmbPixelFormatMono8)
     {
+        if (outFailureReason)
+            *outFailureReason = "Unsupported pixel format: " + std::to_string((int)pixelFormat) + " (expected Mono8)";
         std::cout << "Non-Mono8 format detected — this script currently only handles Mono8\n";
         return false;
     }
@@ -150,6 +159,8 @@ bool captureFrame(CameraPtr camera, VmbUint32_t& outWidth, VmbUint32_t& outHeigh
     VmbErrorType imgErr = frame->GetImage(pBuffer); // Get the image buffer from the frame
     if (imgErr != VmbErrorSuccess || pBuffer == nullptr)
     {
+        if (outFailureReason)
+            *outFailureReason = "Failed to get image buffer, error code: " + std::to_string((int)imgErr);
         std::cout << "Failed to get image buffer from frame\n";
         return false;
     }
